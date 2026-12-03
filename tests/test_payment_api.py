@@ -1,6 +1,7 @@
 import httpx
 import pytest
 from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor
 
 
 @pytest.mark.parametrize("amount", [149.99, 500, 999.99])
@@ -56,3 +57,61 @@ def test_reject_invalid_amount(amount, order_id, db_connection):
     
     result_after = db_connection.execute(query, (order_id,)).fetchone()
     assert result_after is None, f"Payment was incorrectly created in db"
+    
+
+def test_reject_duplicate_payment(order_id, db_connection):
+    payload = {"order_id": order_id, "amount": 100}
+    query = "SELECT * FROM payments WHERE order_id = %s"
+    
+    result_before = db_connection.execute(query, (order_id,)).fetchone()
+    assert result_before is None, f"Payment with order_id {order_id} already exists"
+    
+    try:
+        response = httpx.post("http://127.0.0.1:8000/payments", json=payload)
+        assert response.status_code == 201
+        response_json = response.json()
+        assert response_json["order_id"] == order_id
+        assert Decimal(str(response_json["amount"])) == Decimal("100")
+        assert response_json["status"] == "PENDING"
+        
+        response = httpx.post("http://127.0.0.1:8000/payments", json=payload)
+        assert response.status_code == 409
+        
+        payload["amount"] = 300
+        response = httpx.post("http://127.0.0.1:8000/payments", json=payload)
+        assert response.status_code == 409
+        
+        result_after = db_connection.execute(query, (order_id,)).fetchall()
+        assert len(result_after) == 1, f"Duplicate payment was incorrectly created in db"
+        assert result_after[0]["order_id"] == order_id
+        assert result_after[0]["amount"] == 100
+        assert result_after[0]["status"] == "PENDING"
+    finally:
+        db_connection.rollback()
+        db_connection.execute("DELETE FROM payments WHERE order_id = %s", (order_id,))
+        db_connection.commit()
+    
+
+def test_concurrent_duplicate_payment(order_id, db_connection):
+    payload = {"order_id": order_id, "amount": 100}
+    query = "SELECT * FROM payments WHERE order_id = %s"
+    
+    result_before = db_connection.execute(query, (order_id,)).fetchone()
+    assert result_before is None, f"Payment with order_id {order_id} already exists"
+    try:
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            results = list(executor.map(lambda _: httpx.post("http://127.0.0.1:8000/payments", json=payload), range(10)))
+            
+        successful_responses = [r for r in results if r.status_code == 201]
+        conflict_responses = [r for r in results if r.status_code == 409]
+        assert len(successful_responses) == 1, f"Expected 1 successful response, got {len(successful_responses)}"
+        assert len(conflict_responses) == 9, f"Expected 9 conflict responses, got {len(conflict_responses)}"
+        result_after = db_connection.execute(query, (order_id,)).fetchall()
+        assert len(result_after) == 1, f"Duplicate payment was incorrectly created in db"
+        assert result_after[0]["order_id"] == order_id
+        assert result_after[0]["amount"] == 100
+        assert result_after[0]["status"] == "PENDING"
+    finally:
+        db_connection.rollback()
+        db_connection.execute("DELETE FROM payments WHERE order_id = %s", (order_id,))
+        db_connection.commit()
