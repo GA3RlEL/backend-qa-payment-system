@@ -1,28 +1,21 @@
 import json
 import logging
-import os
 from contextlib import asynccontextmanager
 from decimal import Decimal
-from pathlib import Path
 from queue import Empty, Queue
 from typing import Annotated
 
 import pika
-import psycopg
 import simplejson
-from dotenv import dotenv_values
 from fastapi import FastAPI, HTTPException, Request
 from fastapi import Path as PathParam
 from fastapi.routing import APIRoute
 from psycopg.errors import NumericValueOutOfRange
-from psycopg.rows import dict_row
 from pydantic import BaseModel, BeforeValidator, Field
 
+from connections import PAYMENTS_CREATED_QUEUE, RABBITMQ_TIMEOUT, ROOT, connect, rabbitmq_parameters
 
-ROOT = Path(__file__).resolve().parent
 LOGGER = logging.getLogger(__name__)
-PAYMENTS_CREATED_QUEUE = "payments.created"
-RABBITMQ_TIMEOUT = 5
 
 
 class DecimalRequest(Request):
@@ -66,33 +59,7 @@ def parse_path_order_id(value: str) -> int:
     return int(value)
 
 
-def connect():
-    env = dotenv_values(ROOT / ".env")
-    return psycopg.connect(
-        host="127.0.0.1",
-        port=5432,
-        dbname=env["POSTGRES_DB"],
-        user=env["POSTGRES_USER"],
-        password=env["POSTGRES_PASSWORD"],
-        connect_timeout=5,
-        row_factory=dict_row,
-    )
-
-
 def publish_payment_created(payment: Payment) -> None:
-    env = dotenv_values(ROOT / ".env")
-    parameters = pika.ConnectionParameters(
-        host="127.0.0.1",
-        port=5672,
-        virtual_host=os.getenv("RABBITMQ_VHOST", env.get("RABBITMQ_VHOST") or "/"),
-        credentials=pika.PlainCredentials(
-            env["RABBITMQ_DEFAULT_USER"], env["RABBITMQ_DEFAULT_PASS"]
-        ),
-        connection_attempts=1,
-        socket_timeout=RABBITMQ_TIMEOUT,
-        stack_timeout=RABBITMQ_TIMEOUT + 1,
-        blocked_connection_timeout=RABBITMQ_TIMEOUT,
-    )
     body = simplejson.dumps(
         {
             "event_type": "payment.created",
@@ -113,7 +80,7 @@ def publish_payment_created(payment: Payment) -> None:
     def on_return(_channel, method, _properties, _body):
         outcomes.put(f"RabbitMQ could not route the event ({method.reply_text})")
 
-    with pika.Connection(parameters, timeout=RABBITMQ_TIMEOUT) as broker:
+    with pika.Connection(rabbitmq_parameters(), timeout=RABBITMQ_TIMEOUT) as broker:
         channel = broker.channel(timeout=RABBITMQ_TIMEOUT)
         channel.queue_declare(PAYMENTS_CREATED_QUEUE, durable=True, timeout=RABBITMQ_TIMEOUT)
         # A mandatory unroutable message is returned before the broker confirms it.

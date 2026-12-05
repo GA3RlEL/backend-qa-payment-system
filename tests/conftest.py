@@ -9,6 +9,7 @@ import httpx
 import subprocess
 from time import monotonic, sleep
 from pika.exceptions import AMQPConnectionError
+import sys
 
 load_dotenv()
 
@@ -104,3 +105,33 @@ def httpx_client():
     base_url = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000")
     with httpx.Client(base_url=base_url) as client:
         yield client
+
+@pytest.fixture
+def payment_worker():
+    process = None
+
+    def start_worker():
+        nonlocal process
+        if process is None or process.poll() is not None:
+            process = subprocess.Popen(
+                [sys.executable, "-m", "worker"],
+            )
+
+    def stop_worker():
+        if process is None or process.poll() is not None:
+            return
+
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+    try:
+        yield {
+            "start": start_worker,
+            "stop": stop_worker
+            }
+    finally:
+        stop_worker()
