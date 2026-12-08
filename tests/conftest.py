@@ -11,6 +11,8 @@ from time import monotonic, sleep
 from pika.exceptions import AMQPConnectionError
 import sys
 
+from connections import connect
+
 load_dotenv()
 
 @pytest.fixture
@@ -47,7 +49,7 @@ def rabbitmq_channel(rabbitmq_factory):
             
 @pytest.fixture
 def rabbitmq_factory():
-    def create_connection():
+    def create_connection(virtual_host="/"):
         credentials = pika.PlainCredentials(
             os.environ["RABBITMQ_DEFAULT_USER"], os.environ["RABBITMQ_DEFAULT_PASS"]
         )
@@ -55,11 +57,24 @@ def rabbitmq_factory():
             pika.ConnectionParameters(
                 host="127.0.0.1",
                 port=5672,
+                virtual_host=virtual_host,
                 credentials=credentials
             )
         )
         return connection
     return create_connection
+
+
+@pytest.fixture
+def rabbitmq_management():
+    with httpx.Client(
+        base_url="http://127.0.0.1:15672/api",
+        auth=(os.environ["RABBITMQ_DEFAULT_USER"], os.environ["RABBITMQ_DEFAULT_PASS"]),
+        timeout=5,
+        trust_env=False,
+    ) as client:
+        yield client
+
 
 @pytest.fixture
 def rabbitmq_control():
@@ -105,6 +120,41 @@ def httpx_client():
     base_url = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000")
     with httpx.Client(base_url=base_url) as client:
         yield client
+
+
+@pytest.fixture
+def postgres_control():
+    needs_restart = False
+
+    def wait_for_postgres():
+        deadline = monotonic() + 30
+        while True:
+            try:
+                with connect() as db:
+                    db.execute("SELECT 1")
+                return
+            except psycopg.OperationalError as exc:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("PostgreSQL was not ready within 30 seconds") from exc
+                sleep(min(0.2, remaining))
+
+    def stop_postgres():
+        nonlocal needs_restart
+        needs_restart = True
+        subprocess.run(["docker", "compose", "stop", "postgres"], check=True, timeout=30)
+
+    def start_postgres():
+        nonlocal needs_restart
+        if needs_restart:
+            subprocess.run(["docker", "compose", "start", "postgres"], check=True, timeout=30)
+            wait_for_postgres()
+            needs_restart = False
+
+    try:
+        yield {"start": start_postgres, "stop": stop_postgres, "wait": wait_for_postgres}
+    finally:
+        start_postgres()
 
 @pytest.fixture
 def payment_worker():
